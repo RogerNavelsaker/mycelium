@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use rhizome::{
     index::{Source, SourceRecord},
     lock::{FileLock, LockMode},
@@ -49,6 +49,10 @@ enum Command {
     },
     /// Show graph statistics.
     Status,
+    /// Check the local store and index.
+    Doctor,
+    /// Generate shell completions.
+    Completions { shell: String },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -96,7 +100,7 @@ async fn run() -> Result<()> {
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
     )
     .map_err(anyhow::Error::msg)?;
-    if !matches!(cli.command, Command::Init) {
+    if !matches!(cli.command, Command::Init | Command::Completions { .. }) {
         std::env::set_current_dir(store_root()?)?;
     }
     match cli.command {
@@ -166,6 +170,60 @@ async fn run() -> Result<()> {
                     .collect::<Vec<_>>(),
             );
             emit(mode, &human, &counts)?;
+        }
+        Command::Doctor => {
+            require_initialized()?;
+            let root = std::env::current_dir()?;
+            let source_path = root.join(".mycelium/graph.jsonl");
+            let sources = if source_path.exists() {
+                vec![Source { path: source_path }]
+            } else {
+                Vec::new()
+            };
+            let report = rhizome::doctor::doctor(
+                &root,
+                rhizome::doctor::default_lock_path(&root),
+                root.join(".mycelium/index.db"),
+                &sources,
+                1,
+            )
+            .await?;
+            let data = serde_json::json!({
+                "store_root_exists": report.store_root_exists,
+                "lock_writable": report.lock_writable,
+                "index_fresh": report.index_fresh,
+                "schema_version": report.schema_version,
+            });
+            emit(
+                mode,
+                &format!(
+                    "Store: {}\nLock writable: {}\nIndex fresh: {}\nSchema version: {}",
+                    report.store_root_exists,
+                    report.lock_writable,
+                    report.index_fresh,
+                    report
+                        .schema_version
+                        .map_or("unknown".into(), |v| v.to_string())
+                ),
+                &data,
+            )?;
+        }
+        Command::Completions { shell } => {
+            let shell = match shell.as_str() {
+                "bash" => rhizome::completions::CompletionShell::Bash,
+                "zsh" => rhizome::completions::CompletionShell::Zsh,
+                "fish" => rhizome::completions::CompletionShell::Fish,
+                "nushell" => rhizome::completions::CompletionShell::Nushell,
+                "powershell" => rhizome::completions::CompletionShell::PowerShell,
+                _ => bail!(
+                    "unsupported shell: {shell} (expected bash, zsh, fish, nushell, or powershell)"
+                ),
+            };
+            rhizome::completions::generate_completions(
+                &mut Cli::command(),
+                shell,
+                &mut std::io::stdout(),
+            );
         }
         Command::Status => {
             let stats = query_status().await?;
