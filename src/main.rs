@@ -189,7 +189,7 @@ fn emit<T: Serialize>(mode: OutputMode, human: &str, data: &T) -> Result<()> {
     match mode {
         OutputMode::Human => println!("{human}"),
         OutputMode::Json | OutputMode::Robot => println!("{}", ui::json_success(data)?),
-        OutputMode::Toon => println!("{human}"),
+        OutputMode::Toon => println!("{}", rhizome::output::Envelope::success(data).serialize(mode)?),
     }
     Ok(())
 }
