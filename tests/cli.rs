@@ -91,6 +91,17 @@ fn init_build_queries_and_machine_output_work() {
     assert!(status.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["data"]["notes"], 5);
+    let doctor = run(&dir, &["doctor", "--json"]);
+    assert!(
+        doctor.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let doctor: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(doctor["data"]["store_root_exists"], true);
+    assert_eq!(doctor["data"]["lock_writable"], true);
+    assert_eq!(doctor["data"]["index_fresh"], true);
+    assert_eq!(doctor["data"]["schema_version"], 1);
     let toon = run(&dir, &["--format", "toon", "status"]);
     assert!(
         toon.status.success(),
@@ -101,5 +112,21 @@ fn init_build_queries_and_machine_output_work() {
     assert!(toon.contains("ok: true"));
     assert!(toon.contains("data:"));
     assert!(toon.contains("notes: 5"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn completions_generate_requested_shell_script() {
+    let dir = workspace();
+    let output = run(&dir, &["completions", "bash"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let script = String::from_utf8(output.stdout).unwrap();
+    assert!(script.contains("mycelium"));
+    assert!(script.contains("doctor"));
+    assert!(script.contains("completions"));
     let _ = fs::remove_dir_all(dir);
 }
