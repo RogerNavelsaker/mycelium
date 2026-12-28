@@ -91,5 +91,15 @@ fn init_build_queries_and_machine_output_work() {
     assert!(status.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["data"]["notes"], 5);
+    let toon = run(&dir, &["--format", "toon", "status"]);
+    assert!(
+        toon.status.success(),
+        "{}",
+        String::from_utf8_lossy(&toon.stderr)
+    );
+    let toon = String::from_utf8(toon.stdout).unwrap();
+    assert!(toon.contains("ok: true"));
+    assert!(toon.contains("data:"));
+    assert!(toon.contains("notes: 5"));
     let _ = fs::remove_dir_all(dir);
 }
