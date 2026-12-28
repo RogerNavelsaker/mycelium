@@ -15,3 +15,4 @@ rhizome = { git = "https://github.com/RogerNavelsaker/rhizome.git", branch = "ma
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+turso = "0.9.0-pre.10"
