@@ -106,8 +106,9 @@ async fn run() -> Result<()> {
     match cli.command {
         Command::Init => {
             let current = std::env::current_dir()?;
-            let root = rhizome::find_store_root(&current, ".mycelium")
-                .or_else(|| rhizome::find_store_root(&current, ".git"))
+            let root = rhizome::StoreRef::discover(&current, "mycelium", ".mycelium")
+                .or_else(|| rhizome::StoreRef::discover(&current, "git", ".git"))
+                .map(|store| store.root)
                 .unwrap_or(current);
             std::env::set_current_dir(root)?;
             init()?;
@@ -297,8 +298,9 @@ fn require_initialized() -> Result<()> {
 
 fn store_root() -> Result<PathBuf> {
     let current = std::env::current_dir()?;
-    rhizome::find_store_root(&current, ".mycelium")
-        .or_else(|| rhizome::find_store_root(&current, ".git"))
+    rhizome::StoreRef::discover(&current, "mycelium", ".mycelium")
+        .or_else(|| rhizome::StoreRef::discover(&current, "git", ".git"))
+        .map(|store| store.root)
         .context("not inside a mycelium store; run `mycelium init` first")
 }
 

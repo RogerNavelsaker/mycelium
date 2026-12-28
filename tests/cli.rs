@@ -1,5 +1,7 @@
 use std::{
     fs,
+    thread,
+    time::Duration,
     path::PathBuf,
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
@@ -128,5 +130,46 @@ fn completions_generate_requested_shell_script() {
     assert!(script.contains("mycelium"));
     assert!(script.contains("doctor"));
     assert!(script.contains("completions"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn corrupt_index_database_is_rebuilt() {
+    let dir = workspace();
+    let init = run(&dir, &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    fs::create_dir(dir.join("notes")).unwrap();
+    fs::write(dir.join("notes/a.md"), "#alpha\n").unwrap();
+    let first = run(&dir, &["build", "notes"]);
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+
+    fs::write(dir.join(".mycelium/index.db"), b"corrupt database").unwrap();
+    let rebuilt = run(&dir, &["build", "notes"]);
+    assert!(rebuilt.status.success(), "{}", String::from_utf8_lossy(&rebuilt.stderr));
+    let status = run(&dir, &["status", "--format", "json"]);
+    assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn build_waits_for_advisory_lock_contention() {
+    let dir = workspace();
+    let init = run(&dir, &["init"]);
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    fs::create_dir(dir.join("notes")).unwrap();
+    fs::write(dir.join("notes/a.md"), "#alpha\n").unwrap();
+
+    let lock = rhizome::lock::FileLock::acquire(
+        dir.join(".mycelium/index.lock"),
+        rhizome::lock::LockMode::Exclusive,
+        Duration::from_secs(1),
+    ).unwrap();
+    let build_dir = dir.clone();
+    let build = thread::spawn(move || run(&build_dir, &["build", "notes"]));
+    thread::sleep(Duration::from_millis(150));
+    assert!(!dir.join(".mycelium/index.db").exists(), "build bypassed held index lock");
+    drop(lock);
+    let output = build.join().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let _ = fs::remove_dir_all(dir);
 }
