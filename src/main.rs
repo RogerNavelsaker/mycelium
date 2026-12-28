@@ -8,6 +8,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use rhizome::{
+    index::{Source, SourceRecord},
+    lock::{FileLock, LockMode},
     output::{ExitCode, OutputMode},
     ui,
 };
@@ -94,8 +96,16 @@ async fn run() -> Result<()> {
         std::io::IsTerminal::is_terminal(&std::io::stdout()),
     )
     .map_err(anyhow::Error::msg)?;
+    if !matches!(cli.command, Command::Init) {
+        std::env::set_current_dir(store_root()?)?;
+    }
     match cli.command {
         Command::Init => {
+            let current = std::env::current_dir()?;
+            let root = rhizome::find_store_root(&current, ".mycelium")
+                .or_else(|| rhizome::find_store_root(&current, ".git"))
+                .unwrap_or(current);
+            std::env::set_current_dir(root)?;
             init()?;
             emit(
                 mode,
@@ -110,7 +120,6 @@ async fn run() -> Result<()> {
             }
             let notes = read_notes(&paths)?;
             let graph = build_graph(notes);
-            write_graph(&graph)?;
             write_index(&graph).await?;
             let concepts = graph
                 .iter()
@@ -189,7 +198,10 @@ fn emit<T: Serialize>(mode: OutputMode, human: &str, data: &T) -> Result<()> {
     match mode {
         OutputMode::Human => println!("{human}"),
         OutputMode::Json | OutputMode::Robot => println!("{}", ui::json_success(data)?),
-        OutputMode::Toon => println!("{}", rhizome::output::Envelope::success(data).serialize(mode)?),
+        OutputMode::Toon => println!(
+            "{}",
+            rhizome::output::Envelope::success(data).serialize(mode)?
+        ),
     }
     Ok(())
 }
@@ -223,6 +235,13 @@ fn require_initialized() -> Result<()> {
         bail!("run `mycelium init` first");
     }
     Ok(())
+}
+
+fn store_root() -> Result<PathBuf> {
+    let current = std::env::current_dir()?;
+    rhizome::find_store_root(&current, ".mycelium")
+        .or_else(|| rhizome::find_store_root(&current, ".git"))
+        .context("not inside a mycelium store; run `mycelium init` first")
 }
 
 fn read_notes(paths: &[PathBuf]) -> Result<BTreeMap<String, BTreeSet<String>>> {
@@ -442,6 +461,7 @@ fn build_graph(notes: BTreeMap<String, BTreeSet<String>>) -> Vec<GraphNote> {
         .collect()
 }
 
+#[cfg(test)]
 fn concept_counts(graph: &[GraphNote]) -> Vec<(String, usize)> {
     let mut counts = BTreeMap::<String, usize>::new();
     for note in graph {
@@ -456,76 +476,38 @@ fn concept_counts(graph: &[GraphNote]) -> Vec<(String, usize)> {
     counts
 }
 
-fn graph_path() -> PathBuf {
-    Path::new(".mycelium/graph.jsonl").to_path_buf()
-}
-fn write_graph(graph: &[GraphNote]) -> Result<()> {
-    let mut contents = String::new();
-    for note in graph {
-        contents.push_str(&serde_json::to_string(note)?);
-        contents.push('\n');
-    }
-    rhizome::jsonl::atomic_write(graph_path(), contents.as_bytes()).context("writing graph")
-}
-
 async fn write_index(graph: &[GraphNote]) -> Result<()> {
     let db_path = ".mycelium/index.db";
-    let db = Builder::new_local(db_path).build().await?;
-    let conn = db.connect()?;
-    conn.execute("DROP TABLE IF EXISTS concepts", ()).await?;
-    conn.execute("DROP TABLE IF EXISTS neighbors", ()).await?;
-    conn.execute("DROP TABLE IF EXISTS notes", ()).await?;
-    conn.execute(
-        "CREATE TABLE notes (id TEXT PRIMARY KEY, concepts TEXT NOT NULL)",
-        (),
-    )
-    .await?;
-    conn.execute(
-        "CREATE TABLE concepts (concept TEXT PRIMARY KEY, note_count INTEGER NOT NULL)",
-        (),
-    )
-    .await?;
-    conn.execute("CREATE TABLE neighbors (note_id TEXT NOT NULL, neighbor_id TEXT NOT NULL, shared_concepts INTEGER NOT NULL, PRIMARY KEY(note_id, neighbor_id))", ()).await?;
-    for note in graph {
-        conn.execute(
-            &format!(
-                "INSERT INTO notes VALUES ({}, {})",
-                sql_quote(&note.id),
-                sql_quote(&serde_json::to_string(&note.concepts)?)
-            ),
-            (),
-        )
-        .await?;
-        for neighbor in &note.neighbors {
-            conn.execute(
-                &format!(
-                    "INSERT INTO neighbors VALUES ({}, {}, {})",
-                    sql_quote(&note.id),
-                    sql_quote(&neighbor.id),
-                    neighbor.shared_concepts
-                ),
-                (),
-            )
-            .await?;
-        }
-    }
-    for (concept, count) in concept_counts(graph) {
-        conn.execute(
-            &format!(
-                "INSERT INTO concepts VALUES ({}, {})",
-                sql_quote(&concept),
-                count
-            ),
-            (),
-        )
-        .await?;
-    }
+    let lock = FileLock::acquire(
+        ".mycelium/graph.lock",
+        LockMode::Exclusive,
+        std::time::Duration::from_secs(30),
+    )?;
+    let source_path = Path::new(".mycelium/graph.jsonl");
+    let records = graph
+        .iter()
+        .map(|note| {
+            Ok(serde_json::to_string(&SourceRecord {
+                id: note.id.clone(),
+                content: serde_json::to_string(note)?,
+            })?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let source_content = if records.is_empty() {
+        String::new()
+    } else {
+        records.join("\n") + "\n"
+    };
+    rhizome::jsonl::atomic_write(source_path, source_content.as_bytes())?;
+    let source = Source {
+        path: source_path.to_path_buf(),
+    };
+    let (db, _) =
+        rhizome::index::rebuild_if_changed_with_schema_version(db_path, &[source], 1).await?;
+    drop(db);
+    drop(lock);
     Ok(())
 }
-fn sql_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
 async fn open_index() -> Result<turso::Database> {
     let path = Path::new(".mycelium/index.db");
     if !path.exists() {
@@ -539,61 +521,63 @@ async fn open_index() -> Result<turso::Database> {
 async fn query_neighbors(id: &str, limit: usize) -> Result<Vec<Neighbor>> {
     let db = open_index().await?;
     let conn = db.connect()?;
-    let sql = format!(
-        "SELECT neighbor_id, shared_concepts FROM neighbors WHERE note_id = {} ORDER BY shared_concepts DESC, neighbor_id LIMIT {}",
-        sql_quote(id),
-        limit
-    );
-    let mut rows = conn.query(&sql, ()).await?;
-    let mut neighbors = Vec::new();
+    let mut rows = conn.query("SELECT id, content FROM records", ()).await?;
+    let mut notes = Vec::new();
     while let Some(row) = rows.next().await? {
-        neighbors.push(Neighbor {
-            id: row.get(0)?,
-            shared_concepts: row.get::<i64>(1)? as usize,
-        });
+        notes.push(serde_json::from_str::<GraphNote>(&row.get::<String>(1)?)?);
     }
-    if neighbors.is_empty() {
-        let mut exists = conn
-            .query(
-                &format!("SELECT 1 FROM notes WHERE id = {}", sql_quote(id)),
-                (),
-            )
-            .await?;
-        if exists.next().await?.is_none() {
-            bail!("note not found: {id}");
-        }
-    }
+    let Some(note) = notes.iter().find(|note| note.id == id) else {
+        bail!("note not found: {id}");
+    };
+    let mut neighbors = note.neighbors.clone();
+    neighbors.sort_by(|a, b| {
+        b.shared_concepts
+            .cmp(&a.shared_concepts)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    neighbors.truncate(limit);
     Ok(neighbors)
 }
 
 async fn query_concepts(limit: usize) -> Result<Vec<ConceptCount>> {
     let db = open_index().await?;
     let conn = db.connect()?;
-    let mut rows = conn.query(&format!("SELECT concept, note_count FROM concepts ORDER BY note_count DESC, concept LIMIT {limit}"), ()).await?;
-    let mut concepts = Vec::new();
+    let mut rows = conn.query("SELECT content FROM records", ()).await?;
+    let mut counts = BTreeMap::<String, usize>::new();
     while let Some(row) = rows.next().await? {
-        concepts.push(ConceptCount {
-            concept: row.get(0)?,
-            notes: row.get::<i64>(1)? as usize,
-        });
+        let note = serde_json::from_str::<GraphNote>(&row.get::<String>(0)?)?;
+        for concept in note.concepts {
+            *counts.entry(concept).or_default() += 1;
+        }
     }
+    let mut concepts = counts
+        .into_iter()
+        .map(|(concept, notes)| ConceptCount { concept, notes })
+        .collect::<Vec<_>>();
+    concepts.sort_by(|a, b| {
+        b.notes
+            .cmp(&a.notes)
+            .then_with(|| a.concept.cmp(&b.concept))
+    });
+    concepts.truncate(limit);
     Ok(concepts)
 }
 
 async fn query_status() -> Result<Value> {
     let db = open_index().await?;
     let conn = db.connect()?;
-    let mut notes = conn.query("SELECT COUNT(*) FROM notes", ()).await?;
-    let mut concepts = conn.query("SELECT COUNT(*) FROM concepts", ()).await?;
-    let mut edges = conn.query("SELECT COUNT(*) / 2 FROM neighbors", ()).await?;
-    let note_count: i64 = notes.next().await?.context("reading note count")?.get(0)?;
-    let concept_count: i64 = concepts
-        .next()
-        .await?
-        .context("reading concept count")?
-        .get(0)?;
-    let edge_count: i64 = edges.next().await?.context("reading edge count")?.get(0)?;
-    Ok(serde_json::json!({"notes":note_count,"concepts":concept_count,"edges":edge_count}))
+    let mut rows = conn.query("SELECT content FROM records", ()).await?;
+    let mut graph = Vec::new();
+    while let Some(row) = rows.next().await? {
+        graph.push(serde_json::from_str::<GraphNote>(&row.get::<String>(0)?)?);
+    }
+    let concepts = graph
+        .iter()
+        .flat_map(|note| &note.concepts)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let edges = graph.iter().map(|note| note.neighbors.len()).sum::<usize>() / 2;
+    Ok(serde_json::json!({"notes":graph.len(),"concepts":concepts,"edges":edges}))
 }
 
 #[cfg(test)]
