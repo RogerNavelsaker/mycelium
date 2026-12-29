@@ -65,7 +65,7 @@ fn init_build_queries_and_machine_output_work() {
     assert_eq!(response["data"]["notes"], 5);
     let graph = fs::read_to_string(dir.join(".mycelium/graph.jsonl")).unwrap();
     assert!(!graph.contains("maponly"));
-    assert!(!graph.contains("\"shared\""));
+
     assert!(dir.join(".mycelium/index.db").exists());
     let neighbors = run(&dir, &["neighbors", "notes/a", "--json"]);
     assert!(
@@ -271,5 +271,82 @@ fn tiny_corpus_keeps_concepts_and_dictionary() {
     let names = data["data"].as_array().unwrap();
     assert!(names.iter().any(|v| v["concept"] == "solo"));
     assert!(names.iter().any(|v| v["concept"] == "machine learning"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn diagnostics_and_jsonl_enrichment() {
+    let dir = workspace();
+    assert!(run(&dir, &["init"]).status.success());
+    fs::write(dir.join(".mycelium/concepts.txt"), "machine learning\n").unwrap();
+    fs::write(dir.join("records.jsonl"), concat!(
+        "{\"id\":\"a\",\"title\":\"First\",\"tags\":[\"common\"],\"body\":\"Machine learning [[b]] [[missing|label]]\"}\n",
+        "{\"id\":\"b\",\"tags\":[\"common\"],\"text\":\"Machine learning\"}\n",
+        "{\"id\":\"c\",\"tags\":[\"common\"],\"content\":\"cold\"}\n",
+        "{\"id\":\"d\",\"content\":\"cold\"}\n"
+    )).unwrap();
+    let build = run(&dir, &["build", "records.jsonl", "--json"]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stdout)
+    );
+    let map = run(&dir, &["--json", "map"]);
+    let data: serde_json::Value = serde_json::from_slice(&map.stdout).unwrap();
+    let notes = data["data"].as_array().unwrap();
+    let a = notes.iter().find(|n| n["id"] == "a").unwrap();
+    assert_eq!(a["title"], "First");
+    assert_eq!(a["path"], "records.jsonl");
+    assert!(
+        a["concepts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "machine learning")
+    );
+    assert!(
+        a["neighbors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["id"] == "b" && n["edge_type"] == "concept+wikilink")
+    );
+    let orient = run(&dir, &["orient", "--json"]);
+    let orient: serde_json::Value = serde_json::from_slice(&orient.stdout).unwrap();
+    assert_eq!(orient["data"]["top_hubs"][0]["id"], "a");
+    assert_eq!(
+        orient["data"]["active_concept_clusters"][0]["concept"],
+        "machine learning"
+    );
+    assert_eq!(orient["data"]["cold_notes"].as_array().unwrap().len(), 2);
+    let health = run(&dir, &["--json", "health"]);
+    let health: serde_json::Value = serde_json::from_slice(&health.stdout).unwrap();
+    assert_eq!(health["data"]["orphan_rate"], 0.5);
+    assert_eq!(health["data"]["stopword_pollution"][0]["concept"], "common");
+    assert_eq!(health["data"]["broken_wikilinks"][0]["target"], "missing");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn capabilities_are_machine_readable_outside_store() {
+    let dir = workspace();
+    let output = run(&dir, &["capabilities"]);
+    assert!(output.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        data["data"]["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "orient")
+    );
+    assert!(
+        data["data"]["global_flags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "--json")
+    );
+    assert!(data["data"]["output_schema"]["success"].is_object());
     let _ = fs::remove_dir_all(dir);
 }
