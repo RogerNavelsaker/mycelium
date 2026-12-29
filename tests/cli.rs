@@ -31,7 +31,7 @@ fn run(dir: &PathBuf, args: &[&str]) -> std::process::Output {
 fn init_build_queries_and_machine_output_work() {
     let dir = workspace();
     fs::write(dir.join(".gitignore"), "target/\n").unwrap();
-    let init = run(&dir, &["init", "--json"]);
+    let init = run(&dir, &["init", "--format", "json"]);
     assert!(
         init.status.success(),
         "{}",
@@ -55,7 +55,7 @@ fn init_build_queries_and_machine_output_work() {
         "{\"id\":\"json-note\",\"concepts\":[\"shared\",\"jsonconcept\"]}\n",
     )
     .unwrap();
-    let build = run(&dir, &["--json", "build", "notes"]);
+    let build = run(&dir, &["--format", "json", "build", "notes"]);
     assert!(
         build.status.success(),
         "{}",
@@ -67,7 +67,7 @@ fn init_build_queries_and_machine_output_work() {
     assert!(!graph.contains("maponly"));
 
     assert!(dir.join(".mycelium/index.db").exists());
-    let neighbors = run(&dir, &["neighbors", "notes/a", "--json"]);
+    let neighbors = run(&dir, &["neighbors", "notes/a", "--format", "json"]);
     assert!(
         neighbors.status.success(),
         "{}",
@@ -93,7 +93,7 @@ fn init_build_queries_and_machine_output_work() {
     assert!(status.status.success());
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["data"]["notes"], 5);
-    let doctor = run(&dir, &["doctor", "--json"]);
+    let doctor = run(&dir, &["doctor", "--format", "json"]);
     assert!(
         doctor.status.success(),
         "{}",
@@ -211,7 +211,7 @@ fn markdown_graph_and_parity_commands() {
     fs::write(dir.join("notes/b.md"), "#alpha\n").unwrap();
     fs::write(dir.join("notes/c.md"), "#other\n").unwrap();
     fs::write(dir.join("notes/d.md"), "#isolated\n").unwrap();
-    let build = run(&dir, &["build", "./notes", "--json"]);
+    let build = run(&dir, &["build", "./notes", "--format", "json"]);
     assert!(
         build.status.success(),
         "{}",
@@ -222,7 +222,7 @@ fn markdown_graph_and_parity_commands() {
     assert!(!graph.contains("ignored"));
     assert!(!graph.contains("hidden"));
     assert!(!graph.contains("./notes"));
-    let neighbors = run(&dir, &["neighbors", "a", "--all", "--json"]);
+    let neighbors = run(&dir, &["neighbors", "a", "--all", "--format", "json"]);
     assert!(
         neighbors.status.success(),
         "{}",
@@ -249,7 +249,7 @@ fn markdown_graph_and_parity_commands() {
         let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(data["ok"], true);
     }
-    let failure = run(&dir, &["neighbors", "missing", "--json"]);
+    let failure = run(&dir, &["neighbors", "missing", "--format", "json"]);
     assert!(!failure.status.success());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&failure.stdout).unwrap()["ok"],
@@ -266,7 +266,7 @@ fn tiny_corpus_keeps_concepts_and_dictionary() {
     fs::write(dir.join(".mycelium/concepts.txt"), "machine learning\n").unwrap();
     fs::write(dir.join("one.md"), "Machine learning and #solo\n").unwrap();
     assert!(run(&dir, &["build", "one.md"]).status.success());
-    let concepts = run(&dir, &["concepts", "--json"]);
+    let concepts = run(&dir, &["concepts", "--format", "json"]);
     let data: serde_json::Value = serde_json::from_slice(&concepts.stdout).unwrap();
     let names = data["data"].as_array().unwrap();
     assert!(names.iter().any(|v| v["concept"] == "solo"));
@@ -285,13 +285,13 @@ fn diagnostics_and_jsonl_enrichment() {
         "{\"id\":\"c\",\"tags\":[\"common\"],\"content\":\"cold\"}\n",
         "{\"id\":\"d\",\"content\":\"cold\"}\n"
     )).unwrap();
-    let build = run(&dir, &["build", "records.jsonl", "--json"]);
+    let build = run(&dir, &["build", "records.jsonl", "--format", "json"]);
     assert!(
         build.status.success(),
         "{}",
         String::from_utf8_lossy(&build.stdout)
     );
-    let map = run(&dir, &["--json", "map"]);
+    let map = run(&dir, &["--format", "json", "map"]);
     let data: serde_json::Value = serde_json::from_slice(&map.stdout).unwrap();
     let notes = data["data"].as_array().unwrap();
     let a = notes.iter().find(|n| n["id"] == "a").unwrap();
@@ -311,7 +311,7 @@ fn diagnostics_and_jsonl_enrichment() {
             .iter()
             .any(|n| n["id"] == "b" && n["edge_type"] == "concept+wikilink")
     );
-    let orient = run(&dir, &["orient", "--json"]);
+    let orient = run(&dir, &["orient", "--format", "json"]);
     let orient: serde_json::Value = serde_json::from_slice(&orient.stdout).unwrap();
     assert_eq!(orient["data"]["top_hubs"][0]["id"], "a");
     assert_eq!(
@@ -319,7 +319,7 @@ fn diagnostics_and_jsonl_enrichment() {
         "machine learning"
     );
     assert_eq!(orient["data"]["cold_notes"].as_array().unwrap().len(), 2);
-    let health = run(&dir, &["--json", "health"]);
+    let health = run(&dir, &["--format", "json", "health"]);
     let health: serde_json::Value = serde_json::from_slice(&health.stdout).unwrap();
     assert_eq!(health["data"]["orphan_rate"], 0.5);
     assert_eq!(health["data"]["stopword_pollution"][0]["concept"], "common");
@@ -345,7 +345,7 @@ fn capabilities_are_machine_readable_outside_store() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|f| f == "--json")
+            .any(|f| f == "--format")
     );
     assert!(data["data"]["output_schema"]["success"].is_object());
     let _ = fs::remove_dir_all(dir);
