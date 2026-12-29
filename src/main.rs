@@ -109,7 +109,7 @@ struct ConceptCount {
 }
 
 fn main() -> ProcessExitCode {
-    let command = ["json", "robot", "format", "quiet"]
+    let command = ["robot", "format", "quiet"]
         .into_iter()
         .fold(Cli::command(), |cmd, name| {
             cmd.mut_arg(name, |arg| arg.global(true))
@@ -119,7 +119,7 @@ fn main() -> ProcessExitCode {
     match run(cli, mode) {
         Ok(()) => ProcessExitCode::SUCCESS,
         Err(error) => {
-            if mode == OutputMode::Human {
+            if mode == OutputMode::Table {
                 eprintln!("mycelium: {error:#}");
             } else if let Ok(output) =
                 Envelope::<()>::failure("error", format!("{error:#}")).serialize(mode)
@@ -276,7 +276,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
                 })).collect();
                 serde_json::json!({"name": sub.get_name(), "about": sub.get_about().map(ToString::to_string), "arguments": args})
             }).collect();
-            let data = serde_json::json!({"commands": commands, "global_flags": ["--json", "--robot", "--format", "--quiet"], "output_schema": {"success": {"ok": true, "data": "command-specific value"}, "failure": {"ok": false, "data": null, "error": {"code": "string", "message": "string"}}}, "formats": ["human", "json", "robot", "toon"], "data_schemas": {
+            let data = serde_json::json!({"commands": commands, "global_flags": ["--robot", "--format", "--quiet"], "output_schema": {"success": {"ok": true, "data": "command-specific value"}, "failure": {"ok": false, "data": null, "error": {"code": "string", "message": "string"}}}, "formats": ["table", "json", "toon"], "data_schemas": {
                 "orient": {"top_hubs": [{"id": "string", "connections": "integer"}], "active_concept_clusters": [{"concept": "string", "notes": "integer"}], "cold_notes": ["note id"]},
                 "health": {"notes": "integer", "orphan_count": "integer", "orphan_rate": "number", "hubs": [{"id": "string", "connections": "integer"}], "stopword_pollution": [{"concept": "string", "notes": "integer"}], "broken_wikilinks": [{"note": "string", "target": "string"}]}
             }});
@@ -380,7 +380,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
 
 fn emit<T: Serialize>(mode: OutputMode, human: &str, data: &T) -> Result<()> {
     match mode {
-        OutputMode::Human => println!("{}", ui::Style::for_stdout().accent(human)),
+        OutputMode::Table => println!("{}", ui::Style::for_stdout().accent(human)),
         OutputMode::Json | OutputMode::Robot => println!("{}", ui::json_success(data)?),
         OutputMode::Toon => println!("{}", Envelope::success(data).serialize(mode)?),
     }
