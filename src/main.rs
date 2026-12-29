@@ -331,7 +331,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
 
 fn emit<T: Serialize>(mode: OutputMode, human: &str, data: &T) -> Result<()> {
     match mode {
-        OutputMode::Human => println!("{human}"),
+        OutputMode::Human => println!("{}", ui::Style::for_stdout().accent(human)),
         OutputMode::Json | OutputMode::Robot => println!("{}", ui::json_success(data)?),
         OutputMode::Toon => println!("{}", Envelope::success(data).serialize(mode)?),
     }
