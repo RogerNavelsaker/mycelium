@@ -61,6 +61,8 @@ enum Command {
     },
     /// Show graph statistics.
     Status,
+    /// Describe commands, flags, and output schemas.
+    Capabilities,
     /// Check the local store and index.
     Doctor,
     /// Generate shell completions.
@@ -75,6 +77,10 @@ struct GraphNote {
     collection: String,
     concepts: Vec<String>,
     neighbors: Vec<Neighbor>,
+    #[serde(default)]
+    original_concepts: Vec<String>,
+    #[serde(default)]
+    broken_wikilinks: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -127,7 +133,10 @@ fn main() -> ProcessExitCode {
 
 #[tokio::main]
 async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
-    if !matches!(cli.command, Command::Init | Command::Completions { .. }) {
+    if !matches!(
+        cli.command,
+        Command::Init | Command::Capabilities | Command::Completions { .. }
+    ) {
         std::env::set_current_dir(store_root()?)?;
     }
     match cli.command {
@@ -150,11 +159,11 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             if paths.is_empty() {
                 bail!("build requires at least one path");
             }
-            let mut notes = read_notes(&paths)?;
-            apply_dictionary(&mut notes)?;
+            let (mut notes, sources) = read_notes(&paths)?;
+            apply_dictionary(&mut notes, &sources)?;
             let mut graph = build_graph(notes);
-            enrich_notes(&mut graph)?;
-            add_wikilink_edges(&mut graph)?;
+            enrich_notes(&mut graph, &sources);
+            add_wikilink_edges(&mut graph, &sources);
             write_index(&graph).await?;
             let concepts = graph
                 .iter()
@@ -220,18 +229,58 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             path.reverse();
             emit(mode, &path.join(" -> "), &path)?;
         }
-        Command::Health | Command::Orient => {
+        Command::Health => {
             let graph = load_graph().await?;
-            let isolated = graph.iter().filter(|n| n.neighbors.is_empty()).count();
-            let data = serde_json::json!({"notes": graph.len(), "edges": graph.iter().map(|n| n.neighbors.len()).sum::<usize>() / 2, "isolated": isolated});
-            emit(
-                mode,
-                &format!(
-                    "Notes: {}\nEdges: {}\nIsolated: {isolated}",
-                    data["notes"], data["edges"]
-                ),
-                &data,
-            )?;
+            let orphan_count = graph.iter().filter(|n| n.neighbors.is_empty()).count();
+            let mut counts = BTreeMap::<&str, usize>::new();
+            for note in &graph {
+                for concept in &note.original_concepts {
+                    *counts.entry(concept).or_default() += 1;
+                }
+            }
+            let stopwords: Vec<_> = counts
+                .iter()
+                .filter(|(_, count)| graph.len() > 2 && **count * 2 > graph.len())
+                .map(|(concept, count)| serde_json::json!({"concept": concept, "notes": count}))
+                .collect();
+            let broken: Vec<_> = graph
+                .iter()
+                .flat_map(|note| {
+                    note.broken_wikilinks
+                        .iter()
+                        .map(|target| serde_json::json!({"note": note.id, "target": target}))
+                })
+                .collect();
+            let hubs = top_hubs(&graph);
+            let data = serde_json::json!({"notes": graph.len(), "orphan_count": orphan_count,
+                "orphan_rate": if graph.is_empty() { 0.0 } else { orphan_count as f64 / graph.len() as f64 },
+                "hubs": hubs, "stopword_pollution": stopwords, "broken_wikilinks": broken});
+            emit(mode, &serde_json::to_string_pretty(&data)?, &data)?;
+        }
+        Command::Orient => {
+            let graph = load_graph().await?;
+            let clusters = query_concepts(10).await?;
+            let cold: Vec<_> = graph
+                .iter()
+                .filter(|n| n.neighbors.is_empty())
+                .map(|n| &n.id)
+                .collect();
+            let data = serde_json::json!({"top_hubs": top_hubs(&graph), "active_concept_clusters": clusters, "cold_notes": cold});
+            emit(mode, &serde_json::to_string_pretty(&data)?, &data)?;
+        }
+        Command::Capabilities => {
+            let command = Cli::command();
+            let commands: Vec<_> = command.get_subcommands().map(|sub| {
+                let args: Vec<_> = sub.get_arguments().map(|arg| serde_json::json!({
+                    "name": arg.get_id().as_str(), "long": arg.get_long(), "required": arg.is_required_set(), "help": arg.get_help().map(ToString::to_string)
+                })).collect();
+                serde_json::json!({"name": sub.get_name(), "about": sub.get_about().map(ToString::to_string), "arguments": args})
+            }).collect();
+            let data = serde_json::json!({"commands": commands, "global_flags": ["--json", "--robot", "--format", "--quiet"], "output_schema": {"success": {"ok": true, "data": "command-specific value"}, "failure": {"ok": false, "data": null, "error": {"code": "string", "message": "string"}}}, "formats": ["human", "json", "robot", "toon"], "data_schemas": {
+                "orient": {"top_hubs": [{"id": "string", "connections": "integer"}], "active_concept_clusters": [{"concept": "string", "notes": "integer"}], "cold_notes": ["note id"]},
+                "health": {"notes": "integer", "orphan_count": "integer", "orphan_rate": "number", "hubs": [{"id": "string", "connections": "integer"}], "stopword_pollution": [{"concept": "string", "notes": "integer"}], "broken_wikilinks": [{"note": "string", "target": "string"}]}
+            }});
+            emit(mode, &serde_json::to_string_pretty(&data)?, &data)?;
         }
         Command::Cold | Command::Map => {
             let graph = load_graph().await?;
@@ -377,7 +426,16 @@ fn store_root() -> Result<PathBuf> {
         .context("not inside a mycelium store; run `mycelium init` first")
 }
 
-fn read_notes(paths: &[PathBuf]) -> Result<BTreeMap<String, BTreeSet<String>>> {
+struct NoteSource {
+    path: String,
+    text: String,
+    title: Option<String>,
+}
+
+type NoteConcepts = BTreeMap<String, BTreeSet<String>>;
+type NoteSources = BTreeMap<String, NoteSource>;
+
+fn read_notes(paths: &[PathBuf]) -> Result<(NoteConcepts, NoteSources)> {
     let mut files = Vec::new();
     for path in paths {
         collect_files(path, &mut files)?;
@@ -385,6 +443,7 @@ fn read_notes(paths: &[PathBuf]) -> Result<BTreeMap<String, BTreeSet<String>>> {
     files.sort();
     files.dedup();
     let mut notes = BTreeMap::new();
+    let mut sources = BTreeMap::new();
     for path in files {
         let ext = path
             .extension()
@@ -398,36 +457,31 @@ fn read_notes(paths: &[PathBuf]) -> Result<BTreeMap<String, BTreeSet<String>>> {
         } else {
             continue;
         };
-        for (id, concepts) in records {
+        for (id, concepts, source) in records {
             if !is_map_or_index(&id) {
+                sources.insert(id.clone(), source);
                 notes.insert(id, concepts);
             }
         }
     }
-    Ok(notes)
+    Ok((notes, sources))
 }
 
-fn apply_dictionary(notes: &mut BTreeMap<String, BTreeSet<String>>) -> Result<()> {
+fn apply_dictionary(notes: &mut NoteConcepts, sources: &NoteSources) -> Result<()> {
     let dictionary = Path::new(".mycelium/concepts.txt");
     if !dictionary.exists() {
         return Ok(());
     }
     let terms = fs::read_to_string(dictionary)?;
     for (id, concepts) in notes.iter_mut() {
-        let path = ["md", "mdx", "markdown"]
-            .iter()
-            .map(|ext| PathBuf::from(id).with_extension(ext))
-            .find(|p| p.is_file());
-        if let Some(path) = path {
-            let text = fs::read_to_string(path)?.to_lowercase();
-            for term in terms
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with('#'))
-            {
-                if text.contains(&term.to_lowercase()) {
-                    add_concept(term, concepts);
-                }
+        let text = sources[id].text.to_lowercase();
+        for term in terms
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+        {
+            if text.contains(&term.to_lowercase()) {
+                add_concept(term, concepts);
             }
         }
     }
@@ -455,7 +509,7 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn parse_markdown(path: &Path) -> Result<Vec<(String, BTreeSet<String>)>> {
+fn parse_markdown(path: &Path) -> Result<Vec<(String, BTreeSet<String>, NoteSource)>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let root = std::env::current_dir()?;
     let relative = if path.is_absolute() {
@@ -516,10 +570,23 @@ fn parse_markdown(path: &Path) -> Result<Vec<(String, BTreeSet<String>)>> {
         extract_wikilinks(&visible, &mut concepts);
         extract_hashtags(&visible, &mut concepts);
     }
-    Ok(vec![(id, concepts)])
+    Ok(vec![(
+        id,
+        concepts,
+        NoteSource {
+            path: path
+                .components()
+                .filter(|c| !matches!(c, std::path::Component::CurDir))
+                .collect::<PathBuf>()
+                .to_string_lossy()
+                .into_owned(),
+            text,
+            title: None,
+        },
+    )])
 }
 
-fn parse_jsonl(path: &Path) -> Result<Vec<(String, BTreeSet<String>)>> {
+fn parse_jsonl(path: &Path) -> Result<Vec<(String, BTreeSet<String>, NoteSource)>> {
     let contents =
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let mut notes = Vec::new();
@@ -550,7 +617,29 @@ fn parse_jsonl(path: &Path) -> Result<Vec<(String, BTreeSet<String>)>> {
                 }
             }
         }
-        notes.push((id, concepts));
+        let text = ["content", "text", "body"]
+            .iter()
+            .filter_map(|key| object.get(*key).and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let title = object
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        notes.push((
+            id,
+            concepts,
+            NoteSource {
+                path: path
+                    .components()
+                    .filter(|c| !matches!(c, std::path::Component::CurDir))
+                    .collect::<PathBuf>()
+                    .to_string_lossy()
+                    .into_owned(),
+                text,
+                title,
+            },
+        ));
     }
     Ok(notes)
 }
@@ -619,6 +708,7 @@ fn build_graph(notes: BTreeMap<String, BTreeSet<String>>) -> Vec<GraphNote> {
             *counts.entry(concept.clone()).or_default() += 1;
         }
     }
+    let original = notes.clone();
     let kept: BTreeMap<_, _> = notes
         .into_iter()
         .map(|(id, concepts)| {
@@ -655,6 +745,8 @@ fn build_graph(notes: BTreeMap<String, BTreeSet<String>>) -> Vec<GraphNote> {
                 collection: note_collection(id),
                 concepts: own.iter().cloned().collect(),
                 neighbors,
+                original_concepts: original[id].iter().cloned().collect(),
+                broken_wikilinks: Vec::new(),
             }
         })
         .collect()
@@ -793,37 +885,44 @@ fn resolve_note<'a>(graph: &'a [GraphNote], query: &str) -> Result<&'a GraphNote
     }
     bail!("note not found: {query}")
 }
-fn enrich_notes(graph: &mut [GraphNote]) -> Result<()> {
+fn top_hubs(graph: &[GraphNote]) -> Vec<Value> {
+    let mut notes: Vec<_> = graph.iter().collect();
+    notes.sort_by(|a, b| {
+        b.neighbors
+            .len()
+            .cmp(&a.neighbors.len())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    notes
+        .into_iter()
+        .filter(|n| !n.neighbors.is_empty())
+        .take(10)
+        .map(|n| serde_json::json!({"id": n.id, "connections": n.neighbors.len()}))
+        .collect()
+}
+
+fn enrich_notes(graph: &mut [GraphNote], sources: &NoteSources) {
     for note in graph.iter_mut() {
-        if let Some(path) = ["md", "mdx", "markdown"]
-            .iter()
-            .map(|ext| PathBuf::from(&note.id).with_extension(ext))
-            .find(|p| p.is_file())
-        {
-            note.path = path.to_string_lossy().into_owned();
-            let text = fs::read_to_string(path)?;
-            if let Some(title) = text.lines().find_map(|line| {
+        let source = &sources[&note.id];
+        note.path = source.path.clone();
+        let title = source.title.as_deref().or_else(|| {
+            source.text.lines().find_map(|line| {
                 line.trim()
                     .strip_prefix("title:")
                     .map(str::trim)
                     .or_else(|| line.trim().strip_prefix("# ").map(str::trim))
-            }) && !title.is_empty()
-            {
-                note.title = title.trim_matches(['"', '\'']).to_owned();
-            }
+            })
+        });
+        if let Some(title) = title.filter(|title| !title.is_empty()) {
+            note.title = title.trim_matches(['"', '\'']).to_owned();
         }
     }
-    Ok(())
 }
-fn add_wikilink_edges(graph: &mut [GraphNote]) -> Result<()> {
+fn add_wikilink_edges(graph: &mut [GraphNote], sources: &NoteSources) {
     let mut pairs = BTreeSet::new();
+    let mut broken = BTreeMap::<String, BTreeSet<String>>::new();
     for note in graph.iter() {
-        let path = ["md", "mdx", "markdown"]
-            .iter()
-            .map(|ext| PathBuf::from(&note.id).with_extension(ext))
-            .find(|p| p.is_file());
-        let Some(path) = path else { continue };
-        let text = fs::read_to_string(path)?;
+        let text = &sources[&note.id].text;
         let mut fence = false;
         for line in text.lines() {
             if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
@@ -853,11 +952,23 @@ fn add_wikilink_edges(graph: &mut [GraphNote]) -> Result<()> {
                         let mut pair = [note.id.clone(), other.id.clone()];
                         pair.sort();
                         pairs.insert((pair[0].clone(), pair[1].clone()));
+                    } else if !target.is_empty() && resolve_note(graph, target).is_err() {
+                        broken
+                            .entry(note.id.clone())
+                            .or_default()
+                            .insert(target.to_owned());
                     }
                     rest = after;
                 }
             }
         }
+    }
+    for note in graph.iter_mut() {
+        note.broken_wikilinks = broken
+            .remove(&note.id)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
     }
     for (a, b) in pairs {
         for (from, to) in [(&a, &b), (&b, &a)] {
@@ -889,7 +1000,6 @@ fn add_wikilink_edges(graph: &mut [GraphNote]) -> Result<()> {
             }
         }
     }
-    Ok(())
 }
 
 async fn query_concepts(limit: usize) -> Result<Vec<ConceptCount>> {
