@@ -6,11 +6,11 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use rhizome::{
     index::{Source, SourceRecord},
     lock::{FileLock, LockMode},
-    output::{ExitCode, OutputMode},
+    output::{Envelope, ExitCode, OutputArgs, OutputMode},
     ui,
 };
 use serde::{Deserialize, Serialize};
@@ -18,14 +18,14 @@ use serde_json::Value;
 use turso::Builder;
 
 #[derive(Parser)]
-#[command(name = "mycelium", about = "Deterministic concept co-occurrence graph")]
+#[command(
+    name = "mycelium",
+    version,
+    about = "Deterministic concept co-occurrence graph"
+)]
 struct Cli {
-    #[arg(long, global = true, conflicts_with_all = ["json", "format"])]
-    robot: bool,
-    #[arg(long, global = true, conflicts_with = "format")]
-    json: bool,
-    #[arg(long, global = true, value_name = "FORMAT")]
-    format: Option<String>,
+    #[command(flatten)]
+    output: OutputArgs,
     #[command(subcommand)]
     command: Command,
 }
@@ -41,7 +41,19 @@ enum Command {
         id: String,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+        #[arg(long)]
+        all: bool,
     },
+    /// Find a shortest path between notes.
+    Path { from: String, to: String },
+    /// Summarize graph connectivity.
+    Health,
+    /// List isolated notes.
+    Cold,
+    /// Show a graph overview.
+    Orient,
+    /// List graph notes and their connections.
+    Map,
     /// List the most common concepts.
     Concepts {
         #[arg(long, default_value_t = 20)]
@@ -58,6 +70,9 @@ enum Command {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct GraphNote {
     id: String,
+    title: String,
+    path: String,
+    collection: String,
     concepts: Vec<String>,
     neighbors: Vec<Neighbor>,
 }
@@ -65,7 +80,13 @@ struct GraphNote {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Neighbor {
     id: String,
-    shared_concepts: usize,
+    title: String,
+    path: String,
+    collection: String,
+    confidence: f64,
+    shared_concepts: Vec<String>,
+    edge_type: String,
+    weight: f64,
 }
 
 #[derive(Serialize)]
@@ -82,24 +103,30 @@ struct ConceptCount {
 }
 
 fn main() -> ProcessExitCode {
-    match run() {
+    let command = ["json", "robot", "format", "quiet"]
+        .into_iter()
+        .fold(Cli::command(), |cmd, name| {
+            cmd.mut_arg(name, |arg| arg.global(true))
+        });
+    let cli = Cli::from_arg_matches(&command.get_matches()).expect("valid arguments");
+    let mode = cli.output.resolve();
+    match run(cli, mode) {
         Ok(()) => ProcessExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("mycelium: {error:#}");
+            if mode == OutputMode::Human {
+                eprintln!("mycelium: {error:#}");
+            } else if let Ok(output) =
+                Envelope::<()>::failure("error", format!("{error:#}")).serialize(mode)
+            {
+                println!("{output}");
+            }
             ProcessExitCode::from(ExitCode::General as u8)
         }
     }
 }
 
 #[tokio::main]
-async fn run() -> Result<()> {
-    let cli = Cli::parse();
-    let output_args = output_args(&cli);
-    let mode = OutputMode::resolve(
-        output_args,
-        std::io::IsTerminal::is_terminal(&std::io::stdout()),
-    )
-    .map_err(anyhow::Error::msg)?;
+async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
     if !matches!(cli.command, Command::Init | Command::Completions { .. }) {
         std::env::set_current_dir(store_root()?)?;
     }
@@ -123,8 +150,11 @@ async fn run() -> Result<()> {
             if paths.is_empty() {
                 bail!("build requires at least one path");
             }
-            let notes = read_notes(&paths)?;
-            let graph = build_graph(notes);
+            let mut notes = read_notes(&paths)?;
+            apply_dictionary(&mut notes)?;
+            let mut graph = build_graph(notes);
+            enrich_notes(&mut graph)?;
+            add_wikilink_edges(&mut graph)?;
             write_index(&graph).await?;
             let concepts = graph
                 .iter()
@@ -146,8 +176,8 @@ async fn run() -> Result<()> {
                 &summary,
             )?;
         }
-        Command::Neighbors { id, limit } => {
-            let rows = query_neighbors(&id, limit).await?;
+        Command::Neighbors { id, limit, all } => {
+            let rows = query_neighbors(&id, if all { usize::MAX } else { limit }).await?;
             let human = if rows.is_empty() {
                 "No neighbors".to_owned()
             } else {
@@ -155,11 +185,69 @@ async fn run() -> Result<()> {
                     &["NOTE", "SHARED CONCEPTS"],
                     &rows
                         .iter()
-                        .map(|n| vec![n.id.clone(), n.shared_concepts.to_string()])
+                        .map(|n| vec![n.id.clone(), n.shared_concepts.join(", ")])
                         .collect::<Vec<_>>(),
                 )
             };
             emit(mode, &human, &rows)?;
+        }
+        Command::Path { from, to } => {
+            let graph = load_graph().await?;
+            let start = resolve_note(&graph, &from)?;
+            let end = resolve_note(&graph, &to)?;
+            let mut queue = std::collections::VecDeque::from([start.id.clone()]);
+            let mut previous = BTreeMap::from([(start.id.clone(), String::new())]);
+            while let Some(id) = queue.pop_front() {
+                if id == end.id {
+                    break;
+                }
+                if let Some(note) = graph.iter().find(|n| n.id == id) {
+                    for neighbor in &note.neighbors {
+                        if !previous.contains_key(&neighbor.id) {
+                            previous.insert(neighbor.id.clone(), id.clone());
+                            queue.push_back(neighbor.id.clone());
+                        }
+                    }
+                }
+            }
+            if !previous.contains_key(&end.id) {
+                bail!("no path from {from} to {to}");
+            }
+            let mut path = vec![end.id.clone()];
+            while path.last() != Some(&start.id) {
+                path.push(previous[path.last().unwrap()].clone());
+            }
+            path.reverse();
+            emit(mode, &path.join(" -> "), &path)?;
+        }
+        Command::Health | Command::Orient => {
+            let graph = load_graph().await?;
+            let isolated = graph.iter().filter(|n| n.neighbors.is_empty()).count();
+            let data = serde_json::json!({"notes": graph.len(), "edges": graph.iter().map(|n| n.neighbors.len()).sum::<usize>() / 2, "isolated": isolated});
+            emit(
+                mode,
+                &format!(
+                    "Notes: {}\nEdges: {}\nIsolated: {isolated}",
+                    data["notes"], data["edges"]
+                ),
+                &data,
+            )?;
+        }
+        Command::Cold | Command::Map => {
+            let graph = load_graph().await?;
+            let notes: Vec<_> = if matches!(cli.command, Command::Cold) {
+                graph.iter().filter(|n| n.neighbors.is_empty()).collect()
+            } else {
+                graph.iter().collect()
+            };
+            let human = ui::table(
+                &["NOTE", "CONNECTIONS"],
+                &notes
+                    .iter()
+                    .map(|n| vec![n.id.clone(), n.neighbors.len().to_string()])
+                    .collect::<Vec<_>>(),
+            );
+            emit(mode, &human, &notes)?;
         }
         Command::Concepts { limit } => {
             let counts = query_concepts(limit).await?;
@@ -241,26 +329,11 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-fn output_args(cli: &Cli) -> Vec<String> {
-    if cli.robot {
-        vec!["--robot".into()]
-    } else if cli.json {
-        vec!["--json".into()]
-    } else if let Some(format) = &cli.format {
-        vec!["--format".into(), format.clone()]
-    } else {
-        vec![]
-    }
-}
-
 fn emit<T: Serialize>(mode: OutputMode, human: &str, data: &T) -> Result<()> {
     match mode {
         OutputMode::Human => println!("{human}"),
         OutputMode::Json | OutputMode::Robot => println!("{}", ui::json_success(data)?),
-        OutputMode::Toon => println!(
-            "{}",
-            rhizome::output::Envelope::success(data).serialize(mode)?
-        ),
+        OutputMode::Toon => println!("{}", Envelope::success(data).serialize(mode)?),
     }
     Ok(())
 }
@@ -320,7 +393,7 @@ fn read_notes(paths: &[PathBuf]) -> Result<BTreeMap<String, BTreeSet<String>>> {
             .to_ascii_lowercase();
         let records = if ext == "jsonl" {
             parse_jsonl(&path)?
-        } else if ext == "md" || ext == "markdown" {
+        } else if ext == "md" || ext == "markdown" || ext == "mdx" {
             parse_markdown(&path)?
         } else {
             continue;
@@ -332,6 +405,33 @@ fn read_notes(paths: &[PathBuf]) -> Result<BTreeMap<String, BTreeSet<String>>> {
         }
     }
     Ok(notes)
+}
+
+fn apply_dictionary(notes: &mut BTreeMap<String, BTreeSet<String>>) -> Result<()> {
+    let dictionary = Path::new(".mycelium/concepts.txt");
+    if !dictionary.exists() {
+        return Ok(());
+    }
+    let terms = fs::read_to_string(dictionary)?;
+    for (id, concepts) in notes.iter_mut() {
+        let path = ["md", "mdx", "markdown"]
+            .iter()
+            .map(|ext| PathBuf::from(id).with_extension(ext))
+            .find(|p| p.is_file());
+        if let Some(path) = path {
+            let text = fs::read_to_string(path)?.to_lowercase();
+            for term in terms
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.starts_with('#'))
+            {
+                if text.contains(&term.to_lowercase()) {
+                    add_concept(term, concepts);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -357,9 +457,23 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 
 fn parse_markdown(path: &Path) -> Result<Vec<(String, BTreeSet<String>)>> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let id = path.with_extension("").to_string_lossy().replace('\\', "/");
+    let root = std::env::current_dir()?;
+    let relative = if path.is_absolute() {
+        path.strip_prefix(&root).unwrap_or(path)
+    } else {
+        path
+    };
+    let id = relative
+        .with_extension("")
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .replace('\\', "/");
     let mut concepts = BTreeSet::new();
     let mut in_frontmatter = false;
+    let mut list = false;
+    let mut fence: Option<char> = None;
     for (line_number, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if line_number == 0 && trimmed == "---" {
@@ -370,17 +484,37 @@ fn parse_markdown(path: &Path) -> Result<Vec<(String, BTreeSet<String>)>> {
             in_frontmatter = false;
             continue;
         }
-        if in_frontmatter && (trimmed.starts_with("tags:") || trimmed.starts_with("concepts:")) {
-            let (_, values) = trimmed.split_once(':').unwrap();
-            add_values(values, &mut concepts);
-        }
-        extract_wikilinks(trimmed, &mut concepts);
-        for token in trimmed.split_whitespace() {
-            if let Some(tag) = token.strip_prefix('#') {
-                let tag = tag.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-');
-                add_concept(tag, &mut concepts);
+        if in_frontmatter {
+            if let Some((key, values)) = trimmed.split_once(':') {
+                list = matches!(key, "tags" | "concepts");
+                if list {
+                    add_values(values, &mut concepts);
+                }
+            } else if list && trimmed.starts_with("- ") {
+                add_concept(trimmed[2..].trim().trim_matches(['"', '\'']), &mut concepts);
             }
+            continue;
         }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = trimmed.chars().next().unwrap();
+            if fence == Some(marker) {
+                fence = None;
+            } else if fence.is_none() {
+                fence = Some(marker);
+            }
+            continue;
+        }
+        if fence.is_some() {
+            continue;
+        }
+        let visible = trimmed
+            .split('`')
+            .enumerate()
+            .filter_map(|(i, part)| (i % 2 == 0).then_some(part))
+            .collect::<Vec<_>>()
+            .join(" ");
+        extract_wikilinks(&visible, &mut concepts);
+        extract_hashtags(&visible, &mut concepts);
     }
     Ok(vec![(id, concepts)])
 }
@@ -458,7 +592,7 @@ fn extract_wikilinks(text: &str, out: &mut BTreeSet<String>) {
     }
 }
 fn add_values(value: &str, out: &mut BTreeSet<String>) {
-    for value in value.trim().trim_matches(['[', ']']).split([',', ' ']) {
+    for value in value.trim().trim_matches(['[', ']']).split(',') {
         add_concept(value.trim_matches(['"', '\'', '#']), out);
     }
 }
@@ -491,7 +625,8 @@ fn build_graph(notes: BTreeMap<String, BTreeSet<String>>) -> Vec<GraphNote> {
             let filtered: BTreeSet<String> = concepts
                 .into_iter()
                 .filter(|concept| {
-                    counts.get(concept).copied().unwrap_or_default() * 2 <= note_count
+                    note_count <= 2
+                        || counts.get(concept).copied().unwrap_or_default() * 2 <= note_count
                 })
                 .collect();
             (id, filtered)
@@ -505,15 +640,19 @@ fn build_graph(notes: BTreeMap<String, BTreeSet<String>>) -> Vec<GraphNote> {
                 .iter()
                 .filter(|other| *other != id)
                 .filter_map(|other| {
-                    let shared = own.intersection(&kept[other]).count();
-                    (shared > 0).then(|| Neighbor {
-                        id: other.clone(),
-                        shared_concepts: shared,
-                    })
+                    let shared: Vec<String> = own.intersection(&kept[other]).cloned().collect();
+                    let weight = shared
+                        .iter()
+                        .map(|c| (note_count as f64 / counts[c] as f64).ln() + 1.0)
+                        .sum::<f64>();
+                    (!shared.is_empty()).then(|| make_neighbor(other, shared, "concept", weight))
                 })
                 .collect::<Vec<_>>();
             GraphNote {
                 id: id.clone(),
+                title: note_title(id),
+                path: id.clone(),
+                collection: note_collection(id),
                 concepts: own.iter().cloned().collect(),
                 neighbors,
             }
@@ -579,24 +718,178 @@ async fn open_index() -> Result<turso::Database> {
 }
 
 async fn query_neighbors(id: &str, limit: usize) -> Result<Vec<Neighbor>> {
-    let db = open_index().await?;
-    let conn = db.connect()?;
-    let mut rows = conn.query("SELECT id, content FROM records", ()).await?;
-    let mut notes = Vec::new();
-    while let Some(row) = rows.next().await? {
-        notes.push(serde_json::from_str::<GraphNote>(&row.get::<String>(1)?)?);
-    }
-    let Some(note) = notes.iter().find(|note| note.id == id) else {
-        bail!("note not found: {id}");
-    };
+    let notes = load_graph().await?;
+    let note = resolve_note(&notes, id)?;
     let mut neighbors = note.neighbors.clone();
-    neighbors.sort_by(|a, b| {
-        b.shared_concepts
-            .cmp(&a.shared_concepts)
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    neighbors.sort_by(|a, b| b.weight.total_cmp(&a.weight).then_with(|| a.id.cmp(&b.id)));
     neighbors.truncate(limit);
     Ok(neighbors)
+}
+
+fn note_title(id: &str) -> String {
+    Path::new(id)
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+fn note_collection(id: &str) -> String {
+    Path::new(id)
+        .parent()
+        .unwrap_or(Path::new(""))
+        .to_string_lossy()
+        .into_owned()
+}
+fn make_neighbor(id: &str, shared_concepts: Vec<String>, edge_type: &str, weight: f64) -> Neighbor {
+    Neighbor {
+        id: id.into(),
+        title: note_title(id),
+        path: id.into(),
+        collection: note_collection(id),
+        confidence: 1.0,
+        shared_concepts,
+        edge_type: edge_type.into(),
+        weight,
+    }
+}
+async fn load_graph() -> Result<Vec<GraphNote>> {
+    let db = open_index().await?;
+    let conn = db.connect()?;
+    let mut rows = conn.query("SELECT content FROM records", ()).await?;
+    let mut graph = Vec::new();
+    while let Some(row) = rows.next().await? {
+        graph.push(serde_json::from_str(&row.get::<String>(0)?)?);
+    }
+    Ok(graph)
+}
+fn resolve_note<'a>(graph: &'a [GraphNote], query: &str) -> Result<&'a GraphNote> {
+    let query = query
+        .trim_start_matches("./")
+        .trim_end_matches(".md")
+        .trim_end_matches(".mdx");
+    for tier in 0..4 {
+        let matches: Vec<_> = graph
+            .iter()
+            .filter(|n| match tier {
+                0 => n.id.eq_ignore_ascii_case(query),
+                1 => {
+                    n.id.rsplit('/')
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(query))
+                }
+                2 => {
+                    n.id.to_lowercase()
+                        .ends_with(&format!("/{}", query.to_lowercase()))
+                }
+                _ => n.title.eq_ignore_ascii_case(query),
+            })
+            .collect();
+        if matches.len() == 1 {
+            return Ok(matches[0]);
+        }
+        if matches.len() > 1 {
+            bail!("ambiguous note: {query}");
+        }
+    }
+    bail!("note not found: {query}")
+}
+fn enrich_notes(graph: &mut [GraphNote]) -> Result<()> {
+    for note in graph.iter_mut() {
+        if let Some(path) = ["md", "mdx", "markdown"]
+            .iter()
+            .map(|ext| PathBuf::from(&note.id).with_extension(ext))
+            .find(|p| p.is_file())
+        {
+            note.path = path.to_string_lossy().into_owned();
+            let text = fs::read_to_string(path)?;
+            if let Some(title) = text.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix("title:")
+                    .map(str::trim)
+                    .or_else(|| line.trim().strip_prefix("# ").map(str::trim))
+            }) && !title.is_empty()
+            {
+                note.title = title.trim_matches(['"', '\'']).to_owned();
+            }
+        }
+    }
+    Ok(())
+}
+fn add_wikilink_edges(graph: &mut [GraphNote]) -> Result<()> {
+    let mut pairs = BTreeSet::new();
+    for note in graph.iter() {
+        let path = ["md", "mdx", "markdown"]
+            .iter()
+            .map(|ext| PathBuf::from(&note.id).with_extension(ext))
+            .find(|p| p.is_file());
+        let Some(path) = path else { continue };
+        let text = fs::read_to_string(path)?;
+        let mut fence = false;
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+                fence = !fence;
+                continue;
+            }
+            if fence {
+                continue;
+            }
+            for visible in line.split('`').step_by(2) {
+                let mut rest = visible;
+                while let Some((_, tail)) = rest.split_once("[[") {
+                    let Some((target, after)) = tail.split_once("]]") else {
+                        break;
+                    };
+                    let target = target
+                        .split('|')
+                        .next()
+                        .unwrap_or("")
+                        .split('#')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if let Ok(other) = resolve_note(graph, target)
+                        && note.id != other.id
+                    {
+                        let mut pair = [note.id.clone(), other.id.clone()];
+                        pair.sort();
+                        pairs.insert((pair[0].clone(), pair[1].clone()));
+                    }
+                    rest = after;
+                }
+            }
+        }
+    }
+    for (a, b) in pairs {
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            let note = graph.iter_mut().find(|n| &n.id == from).unwrap();
+            if let Some(edge) = note.neighbors.iter_mut().find(|n| &n.id == to) {
+                edge.edge_type = "concept+wikilink".into();
+                edge.weight += 1.0;
+            } else {
+                note.neighbors
+                    .push(make_neighbor(to, Vec::new(), "wikilink", 1.0));
+            }
+        }
+    }
+    let metadata: BTreeMap<_, _> = graph
+        .iter()
+        .map(|n| {
+            (
+                n.id.clone(),
+                (n.title.clone(), n.path.clone(), n.collection.clone()),
+            )
+        })
+        .collect();
+    for note in graph.iter_mut() {
+        for neighbor in &mut note.neighbors {
+            if let Some((title, path, collection)) = metadata.get(&neighbor.id) {
+                neighbor.title = title.clone();
+                neighbor.path = path.clone();
+                neighbor.collection = collection.clone();
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn query_concepts(limit: usize) -> Result<Vec<ConceptCount>> {

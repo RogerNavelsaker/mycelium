@@ -1,10 +1,10 @@
 use std::{
     fs,
-    thread,
-    time::Duration,
     path::PathBuf,
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::Duration,
 };
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -137,17 +137,33 @@ fn completions_generate_requested_shell_script() {
 fn corrupt_index_database_is_rebuilt() {
     let dir = workspace();
     let init = run(&dir, &["init"]);
-    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
     fs::create_dir(dir.join("notes")).unwrap();
     fs::write(dir.join("notes/a.md"), "#alpha\n").unwrap();
     let first = run(&dir, &["build", "notes"]);
-    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
 
     fs::write(dir.join(".mycelium/index.db"), b"corrupt database").unwrap();
     let rebuilt = run(&dir, &["build", "notes"]);
-    assert!(rebuilt.status.success(), "{}", String::from_utf8_lossy(&rebuilt.stderr));
+    assert!(
+        rebuilt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebuilt.stderr)
+    );
     let status = run(&dir, &["status", "--format", "json"]);
-    assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -155,7 +171,11 @@ fn corrupt_index_database_is_rebuilt() {
 fn build_waits_for_advisory_lock_contention() {
     let dir = workspace();
     let init = run(&dir, &["init"]);
-    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
     fs::create_dir(dir.join("notes")).unwrap();
     fs::write(dir.join("notes/a.md"), "#alpha\n").unwrap();
 
@@ -163,13 +183,93 @@ fn build_waits_for_advisory_lock_contention() {
         dir.join(".mycelium/index.lock"),
         rhizome::lock::LockMode::Exclusive,
         Duration::from_secs(1),
-    ).unwrap();
+    )
+    .unwrap();
     let build_dir = dir.clone();
     let build = thread::spawn(move || run(&build_dir, &["build", "notes"]));
     thread::sleep(Duration::from_millis(150));
-    assert!(!dir.join(".mycelium/index.db").exists(), "build bypassed held index lock");
+    assert!(
+        !dir.join(".mycelium/index.db").exists(),
+        "build bypassed held index lock"
+    );
     drop(lock);
     let output = build.join().unwrap();
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn markdown_graph_and_parity_commands() {
+    let dir = workspace();
+    assert!(run(&dir, &["init"]).status.success());
+    fs::create_dir(dir.join("notes")).unwrap();
+    fs::write(dir.join("notes/a.mdx"), "---\ntags:\n  - machine learning\nconcepts:\n  - alpha\n---\n[[b]] `#hidden [[c]]`\n```\n#ignored [[c]]\n```\n").unwrap();
+    fs::write(dir.join("notes/b.md"), "#alpha\n").unwrap();
+    fs::write(dir.join("notes/c.md"), "#other\n").unwrap();
+    fs::write(dir.join("notes/d.md"), "#isolated\n").unwrap();
+    let build = run(&dir, &["build", "./notes", "--json"]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let graph = fs::read_to_string(dir.join(".mycelium/graph.jsonl")).unwrap();
+    assert!(graph.contains("machine learning"));
+    assert!(!graph.contains("ignored"));
+    assert!(!graph.contains("hidden"));
+    assert!(!graph.contains("./notes"));
+    let neighbors = run(&dir, &["neighbors", "a", "--all", "--json"]);
+    assert!(
+        neighbors.status.success(),
+        "{}",
+        String::from_utf8_lossy(&neighbors.stderr)
+    );
+    let data: serde_json::Value = serde_json::from_slice(&neighbors.stdout).unwrap();
+    assert_eq!(data["data"][0]["id"], "notes/b");
+    assert_eq!(data["data"][0]["edge_type"], "concept+wikilink");
+    assert!(data["data"][0]["weight"].as_f64().unwrap() > 1.0);
+    for args in [
+        vec!["path", "a", "b"],
+        vec!["health"],
+        vec!["cold"],
+        vec!["orient"],
+        vec!["map"],
+    ] {
+        let output = run(&dir, &args);
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(data["ok"], true);
+    }
+    let failure = run(&dir, &["neighbors", "missing", "--json"]);
+    assert!(!failure.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&failure.stdout).unwrap()["ok"],
+        false
+    );
+    assert!(run(&dir, &["-V"]).status.success());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tiny_corpus_keeps_concepts_and_dictionary() {
+    let dir = workspace();
+    assert!(run(&dir, &["init"]).status.success());
+    fs::write(dir.join(".mycelium/concepts.txt"), "machine learning\n").unwrap();
+    fs::write(dir.join("one.md"), "Machine learning and #solo\n").unwrap();
+    assert!(run(&dir, &["build", "one.md"]).status.success());
+    let concepts = run(&dir, &["concepts", "--json"]);
+    let data: serde_json::Value = serde_json::from_slice(&concepts.stdout).unwrap();
+    let names = data["data"].as_array().unwrap();
+    assert!(names.iter().any(|v| v["concept"] == "solo"));
+    assert!(names.iter().any(|v| v["concept"] == "machine learning"));
     let _ = fs::remove_dir_all(dir);
 }
