@@ -391,3 +391,102 @@ fn missing_note_returns_not_found_exit_code() {
     assert_eq!(body["error"]["code"], "not_found");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn doctor_uses_mycelium_lock_and_reports_contention() {
+    let dir = workspace();
+    assert!(run(&dir, &["init"]).status.success());
+
+    let doctor = run(&dir, &["doctor", "--format", "json"]);
+    assert!(
+        doctor.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(body["data"]["lock_writable"], true);
+    assert!(!dir.join(".rhizome.lock").exists());
+
+    let _lock = rhizome::lock::FileLock::acquire(
+        &dir.join(".mycelium/index.lock"),
+        rhizome::lock::LockMode::Exclusive,
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let contended = run(&dir, &["doctor", "--format", "json"]);
+    assert!(
+        contended.status.success(),
+        "{}",
+        String::from_utf8_lossy(&contended.stderr)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&contended.stdout).unwrap();
+    assert_eq!(body["data"]["lock_writable"], false);
+    assert!(!dir.join(".rhizome.lock").exists());
+
+    drop(_lock);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn adjacent_comma_separated_wikilinks_in_markdown() {
+    let dir = workspace();
+    assert!(run(&dir, &["init"]).status.success());
+    fs::create_dir(dir.join("notes")).unwrap();
+    fs::write(dir.join("notes/a.md"), "#alpha\n").unwrap();
+    fs::write(dir.join("notes/b.md"), "#beta\n").unwrap();
+    fs::write(dir.join("notes/c.md"), "See [[a]], [[b]] \n").unwrap();
+
+    let build = run(&dir, &["build", "notes", "--format", "json"]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let neighbors = run(&dir, &["neighbors", "notes/c", "--format", "json"]);
+    assert!(neighbors.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&neighbors.stdout).unwrap();
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"notes/a"), "missing notes/a in {ids:?}");
+    assert!(ids.contains(&"notes/b"), "missing notes/b in {ids:?}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn frontmatter_and_mismatched_fence_in_wikilink_edges() {
+    let dir = workspace();
+    assert!(run(&dir, &["init"]).status.success());
+    fs::create_dir(dir.join("notes")).unwrap();
+    fs::write(dir.join("notes/a.md"), "#alpha\n").unwrap();
+    fs::write(dir.join("notes/b.md"), "#beta\n").unwrap();
+    fs::write(
+        dir.join("notes/c.md"),
+        "---\ntitle: \"[[a]]\"\n---\n```markdown\n[[a]]\n~~~\n```\n[[b]]\n",
+    )
+    .unwrap();
+
+    let build = run(&dir, &["build", "notes", "--format", "json"]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let neighbors = run(&dir, &["neighbors", "notes/c", "--format", "json"]);
+    assert!(neighbors.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&neighbors.stdout).unwrap();
+    let ids: Vec<&str> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert!(!ids.contains(&"notes/a"), "unexpected notes/a in {ids:?}");
+    assert!(ids.contains(&"notes/b"), "missing notes/b in {ids:?}");
+    let _ = fs::remove_dir_all(dir);
+}

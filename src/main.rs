@@ -351,10 +351,11 @@ async fn run(mut cli: Cli, mode: OutputMode) -> Result<()> {
             } else {
                 Vec::new()
             };
+            let store_dir = root.join(".mycelium");
             let report = rhizome::doctor::doctor(
-                &root,
-                rhizome::doctor::default_lock_path(&root),
-                root.join(".mycelium/index.db"),
+                &store_dir,
+                store_dir.join("index.lock"),
+                store_dir.join("index.db"),
                 &sources,
                 1,
             )
@@ -430,7 +431,7 @@ fn init() -> Result<()> {
             updated.push_str(entry);
             updated.push('\n');
         }
-        fs::write(path, updated).context("updating .gitignore")?;
+        rhizome::jsonl::atomic_write(path, updated.as_bytes()).context("updating .gitignore")?;
     }
     Ok(())
 }
@@ -444,10 +445,11 @@ fn require_initialized() -> Result<()> {
 
 fn store_root() -> Result<PathBuf> {
     let current = std::env::current_dir()?;
-    rhizome::StoreRef::discover(&current, "mycelium", ".mycelium")
+    let root = rhizome::StoreRef::discover(&current, "mycelium", ".mycelium")
         .or_else(|| rhizome::StoreRef::discover(&current, "git", ".git"))
         .map(|store| store.root)
-        .context("not inside a mycelium store; run `mycelium init` first")
+        .context("not inside a mycelium store; run `mycelium init` first")?;
+    Ok(root.canonicalize().unwrap_or(root))
 }
 
 struct NoteSource {
@@ -513,6 +515,9 @@ fn apply_dictionary(notes: &mut NoteConcepts, sources: &NoteSources) -> Result<(
 }
 
 fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    if path.is_symlink() && path.is_dir() {
+        return Ok(());
+    }
     if path.is_file() {
         out.push(path.to_path_buf());
         return Ok(());
@@ -524,6 +529,9 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     entries.sort_by_key(|entry| entry.path());
     for entry in entries {
         let child = entry.path();
+        if entry.file_type()?.is_symlink() && child.is_dir() {
+            continue;
+        }
         if child.is_dir() {
             collect_files(&child, out)?;
         } else if child.is_file() {
@@ -533,57 +541,85 @@ fn collect_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn parse_markdown(path: &Path) -> Result<Vec<(String, BTreeSet<String>, NoteSource)>> {
-    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+fn normalize_note_path(path: &Path) -> Result<String> {
     let root = std::env::current_dir()?;
     let relative = if path.is_absolute() {
         path.strip_prefix(&root).unwrap_or(path)
     } else {
         path
     };
-    let id = relative
-        .with_extension("")
+    Ok(relative
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
         .collect::<PathBuf>()
         .to_string_lossy()
-        .replace('\\', "/");
-    let mut concepts = BTreeSet::new();
-    let mut in_frontmatter = false;
-    let mut list = false;
-    let mut fence: Option<char> = None;
-    for (line_number, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
+        .replace('\\', "/"))
+}
+
+#[derive(Default)]
+struct MarkdownLineState {
+    in_frontmatter: bool,
+    fence: Option<char>,
+}
+
+impl MarkdownLineState {
+    /// Advances state for `line`. Returns `Some(true)` if inside YAML frontmatter,
+    /// `Some(false)` if inside a fenced code block or on a delimiter line,
+    /// or `None` if this is a visible body line.
+    fn step(&mut self, line_number: usize, trimmed: &str) -> Option<bool> {
         if line_number == 0 && trimmed == "---" {
-            in_frontmatter = true;
-            continue;
+            self.in_frontmatter = true;
+            return Some(false);
         }
-        if in_frontmatter && trimmed == "---" {
-            in_frontmatter = false;
-            continue;
-        }
-        if in_frontmatter {
-            if let Some((key, values)) = trimmed.split_once(':') {
-                list = matches!(key, "tags" | "concepts");
-                if list {
-                    add_values(values, &mut concepts);
-                }
-            } else if list && trimmed.starts_with("- ") {
-                add_concept(trimmed[2..].trim().trim_matches(['"', '\'']), &mut concepts);
+        if self.in_frontmatter {
+            if trimmed == "---" {
+                self.in_frontmatter = false;
+                return Some(false);
             }
-            continue;
+            return Some(true);
         }
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
             let marker = trimmed.chars().next().unwrap();
-            if fence == Some(marker) {
-                fence = None;
-            } else if fence.is_none() {
-                fence = Some(marker);
+            if self.fence == Some(marker) {
+                self.fence = None;
+            } else if self.fence.is_none() {
+                self.fence = Some(marker);
             }
-            continue;
+            return Some(false);
         }
-        if fence.is_some() {
-            continue;
+        if self.fence.is_some() {
+            return Some(false);
+        }
+        None
+    }
+}
+
+fn parse_markdown(path: &Path) -> Result<Vec<(String, BTreeSet<String>, NoteSource)>> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let rel_path = normalize_note_path(path)?;
+    let id = Path::new(&rel_path)
+        .with_extension("")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let mut concepts = BTreeSet::new();
+    let mut list = false;
+    let mut state = MarkdownLineState::default();
+    for (line_number, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        match state.step(line_number, trimmed) {
+            Some(true) => {
+                if let Some((key, values)) = trimmed.split_once(':') {
+                    list = matches!(key, "tags" | "concepts");
+                    if list {
+                        add_values(values, &mut concepts);
+                    }
+                } else if list && trimmed.starts_with("- ") {
+                    add_concept(trimmed[2..].trim().trim_matches(['"', '\'']), &mut concepts);
+                }
+                continue;
+            }
+            Some(false) => continue,
+            None => {}
         }
         let visible = trimmed
             .split('`')
@@ -598,12 +634,7 @@ fn parse_markdown(path: &Path) -> Result<Vec<(String, BTreeSet<String>, NoteSour
         id,
         concepts,
         NoteSource {
-            path: path
-                .components()
-                .filter(|c| !matches!(c, std::path::Component::CurDir))
-                .collect::<PathBuf>()
-                .to_string_lossy()
-                .into_owned(),
+            path: rel_path,
             text,
             title: None,
         },
@@ -613,6 +644,7 @@ fn parse_markdown(path: &Path) -> Result<Vec<(String, BTreeSet<String>, NoteSour
 fn parse_jsonl(path: &Path) -> Result<Vec<(String, BTreeSet<String>, NoteSource)>> {
     let contents =
         fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let rel_path = normalize_note_path(path)?;
     let mut notes = Vec::new();
     for (line_no, line) in contents.lines().enumerate() {
         if line.trim().is_empty() {
@@ -654,12 +686,7 @@ fn parse_jsonl(path: &Path) -> Result<Vec<(String, BTreeSet<String>, NoteSource)
             id,
             concepts,
             NoteSource {
-                path: path
-                    .components()
-                    .filter(|c| !matches!(c, std::path::Component::CurDir))
-                    .collect::<PathBuf>()
-                    .to_string_lossy()
-                    .into_owned(),
+                path: rel_path.clone(),
                 text,
                 title,
             },
@@ -694,7 +721,7 @@ fn extract_hashtags(text: &str, out: &mut BTreeSet<String>) {
 fn extract_wikilinks(text: &str, out: &mut BTreeSet<String>) {
     let mut remaining = text;
     while let Some((_, rest)) = remaining.split_once("[[") {
-        let Some((target, after)) = rest.split_once("]] ").or_else(|| rest.split_once("]]")) else {
+        let Some((target, after)) = rest.split_once("]]") else {
             break;
         };
         let target = target.split('|').next().unwrap_or_default().trim();
@@ -947,13 +974,9 @@ fn add_wikilink_edges(graph: &mut [GraphNote], sources: &NoteSources) {
     let mut broken = BTreeMap::<String, BTreeSet<String>>::new();
     for note in graph.iter() {
         let text = &sources[&note.id].text;
-        let mut fence = false;
-        for line in text.lines() {
-            if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
-                fence = !fence;
-                continue;
-            }
-            if fence {
+        let mut state = MarkdownLineState::default();
+        for (line_number, line) in text.lines().enumerate() {
+            if state.step(line_number, line.trim()).is_some() {
                 continue;
             }
             for visible in line.split('`').step_by(2) {
