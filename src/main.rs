@@ -66,7 +66,7 @@ enum Command {
     /// Check the local store and index.
     Doctor,
     /// Generate shell completions.
-    Completions { shell: String },
+    Completions { shell: rhizome::completions::CompletionShell },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -269,18 +269,28 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             emit(mode, &serde_json::to_string_pretty(&data)?, &data)?;
         }
         Command::Capabilities => {
-            let command = Cli::command();
-            let commands: Vec<_> = command.get_subcommands().map(|sub| {
-                let args: Vec<_> = sub.get_arguments().map(|arg| serde_json::json!({
-                    "name": arg.get_id().as_str(), "long": arg.get_long(), "required": arg.is_required_set(), "help": arg.get_help().map(ToString::to_string)
-                })).collect();
-                serde_json::json!({"name": sub.get_name(), "about": sub.get_about().map(ToString::to_string), "arguments": args})
-            }).collect();
-            let data = serde_json::json!({"commands": commands, "global_flags": ["--robot", "--format", "--quiet"], "output_schema": {"success": {"ok": true, "data": "command-specific value"}, "failure": {"ok": false, "data": null, "error": {"code": "string", "message": "string"}}}, "formats": ["table", "json", "toon"], "data_schemas": {
-                "orient": {"top_hubs": [{"id": "string", "connections": "integer"}], "active_concept_clusters": [{"concept": "string", "notes": "integer"}], "cold_notes": ["note id"]},
-                "health": {"notes": "integer", "orphan_count": "integer", "orphan_rate": "number", "hubs": [{"id": "string", "connections": "integer"}], "stopword_pollution": [{"concept": "string", "notes": "integer"}], "broken_wikilinks": [{"note": "string", "target": "string"}]}
-            }});
-            emit(mode, &serde_json::to_string_pretty(&data)?, &data)?;
+            let mut schema = rhizome::capabilities::from_clap("mycelium", &Cli::command());
+            schema.extras = Some(serde_json::json!({
+                "data_schemas": {
+                    "orient": {
+                        "top_hubs": [{"id": "string", "connections": "integer"}],
+                        "active_concept_clusters": [{"concept": "string", "notes": "integer"}],
+                        "cold_notes": ["note id"]
+                    },
+                    "health": {
+                        "notes": "integer",
+                        "orphan_count": "integer",
+                        "orphan_rate": "number",
+                        "hubs": [{"id": "string", "connections": "integer"}],
+                        "stopword_pollution": [{"concept": "string", "notes": "integer"}],
+                        "broken_wikilinks": [{"note": "string", "target": "string"}]
+                    }
+                }
+            }));
+            println!(
+                "{}",
+                rhizome::capabilities::format_capabilities(&schema, mode)?
+            );
         }
         Command::Cold | Command::Map => {
             let graph = load_graph().await?;
@@ -347,16 +357,6 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
             )?;
         }
         Command::Completions { shell } => {
-            let shell = match shell.as_str() {
-                "bash" => rhizome::completions::CompletionShell::Bash,
-                "zsh" => rhizome::completions::CompletionShell::Zsh,
-                "fish" => rhizome::completions::CompletionShell::Fish,
-                "nushell" => rhizome::completions::CompletionShell::Nushell,
-                "powershell" => rhizome::completions::CompletionShell::PowerShell,
-                _ => bail!(
-                    "unsupported shell: {shell} (expected bash, zsh, fish, nushell, or powershell)"
-                ),
-            };
             rhizome::completions::generate_completions(
                 &mut Cli::command(),
                 shell,

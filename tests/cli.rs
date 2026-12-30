@@ -347,6 +347,7 @@ fn capabilities_are_machine_readable_outside_store() {
             .iter()
             .any(|f| f == "--format")
     );
-    assert!(data["data"]["output_schema"]["success"].is_object());
+    assert_eq!(data["data"]["output"], "rhizome envelope");
+    assert!(data["data"]["extras"]["data_schemas"]["orient"].is_object());
     let _ = fs::remove_dir_all(dir);
 }
