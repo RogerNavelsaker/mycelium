@@ -351,3 +351,43 @@ fn capabilities_are_machine_readable_outside_store() {
     assert!(data["data"]["extras"]["data_schemas"]["orient"].is_object());
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn build_from_subdirectory_resolves_relative_path() {
+    let dir = workspace();
+    let init = run(&dir, &["init"]);
+    assert!(init.status.success());
+
+    let sub = dir.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("note.md"), "#alpha\n#beta\n").unwrap();
+
+    let build = run(&sub, &["build", "note.md", "--format", "json"]);
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let build: serde_json::Value = serde_json::from_slice(&build.stdout).unwrap();
+    assert_eq!(build["data"]["notes"], 1);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn missing_note_returns_not_found_exit_code() {
+    let dir = workspace();
+    assert!(run(&dir, &["init"]).status.success());
+    fs::create_dir(dir.join("notes")).unwrap();
+    fs::write(dir.join("notes/a.md"), "#alpha\n").unwrap();
+    assert!(run(&dir, &["build", "notes"]).status.success());
+
+    let neighbors = run(&dir, &["neighbors", "missing-note", "--format", "json"]);
+    assert_eq!(
+        neighbors.status.code(),
+        Some(rhizome::output::ExitCode::NotFound as i32)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&neighbors.stdout).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"]["code"], "not_found");
+    let _ = fs::remove_dir_all(dir);
+}
