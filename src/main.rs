@@ -10,7 +10,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use rhizome::{
     index::{Source, SourceRecord},
     lock::{FileLock, LockMode},
-    output::{Envelope, ExitCode, OutputArgs, OutputMode},
+    output::{Envelope, ErrorCode, ExitCode, OutputArgs, OutputMode, emit_failure},
     ui,
 };
 use serde::{Deserialize, Serialize};
@@ -108,6 +108,17 @@ struct ConceptCount {
     notes: usize,
 }
 
+#[derive(Debug)]
+struct NotFoundError(String);
+
+impl std::fmt::Display for NotFoundError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFoundError {}
+
 fn main() -> ProcessExitCode {
     let command = ["robot", "format", "quiet"]
         .into_iter()
@@ -116,28 +127,40 @@ fn main() -> ProcessExitCode {
         });
     let cli = Cli::from_arg_matches(&command.get_matches()).expect("valid arguments");
     let mode = cli.output.resolve();
+    let quiet = cli.output.quiet;
     match run(cli, mode) {
         Ok(()) => ProcessExitCode::SUCCESS,
         Err(error) => {
-            if mode == OutputMode::Table {
-                eprintln!("mycelium: {error:#}");
-            } else if let Ok(output) =
-                Envelope::<()>::failure("error", format!("{error:#}")).serialize(mode)
-            {
-                println!("{output}");
-            }
-            ProcessExitCode::from(ExitCode::General as u8)
+            let (code, exit_code) = if error.downcast_ref::<NotFoundError>().is_some() {
+                (ErrorCode::NotFound, ExitCode::NotFound)
+            } else {
+                (ErrorCode::General, ExitCode::General)
+            };
+            let _ = emit_failure(mode, code, format!("{error:#}"), quiet);
+            ProcessExitCode::from(exit_code as u8)
         }
     }
 }
 
 #[tokio::main]
-async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
+async fn run(mut cli: Cli, mode: OutputMode) -> Result<()> {
     if !matches!(
         cli.command,
         Command::Init | Command::Capabilities | Command::Completions { .. }
     ) {
-        std::env::set_current_dir(store_root()?)?;
+        let cwd = std::env::current_dir()?;
+        let root = store_root()?;
+        if let Command::Build { ref mut paths } = cli.command
+            && cwd != root
+        {
+            for path in paths.iter_mut() {
+                if path.is_relative() {
+                    let joined = cwd.join(&path);
+                    *path = joined.canonicalize().unwrap_or(joined);
+                }
+            }
+        }
+        std::env::set_current_dir(root)?;
     }
     match cli.command {
         Command::Init => {
@@ -322,7 +345,7 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
         Command::Doctor => {
             require_initialized()?;
             let root = std::env::current_dir()?;
-            let source_path = root.join(".mycelium/graph.jsonl");
+            let source_path = PathBuf::from(".mycelium/graph.jsonl");
             let sources = if source_path.exists() {
                 vec![Source { path: source_path }]
             } else {
@@ -381,8 +404,9 @@ async fn run(cli: Cli, mode: OutputMode) -> Result<()> {
 fn emit<T: Serialize>(mode: OutputMode, human: &str, data: &T) -> Result<()> {
     match mode {
         OutputMode::Table => println!("{}", ui::Style::for_stdout().accent(human)),
-        OutputMode::Json | OutputMode::Robot => println!("{}", ui::json_success(data)?),
-        OutputMode::Toon => println!("{}", Envelope::success(data).serialize(mode)?),
+        OutputMode::Json | OutputMode::Robot | OutputMode::Toon => {
+            println!("{}", Envelope::success(data).serialize(mode)?)
+        }
     }
     Ok(())
 }
@@ -770,7 +794,7 @@ fn concept_counts(graph: &[GraphNote]) -> Vec<(String, usize)> {
 async fn write_index(graph: &[GraphNote]) -> Result<()> {
     let db_path = ".mycelium/index.db";
     let lock = FileLock::acquire(
-        ".mycelium/graph.lock",
+        ".mycelium/index.lock",
         LockMode::Exclusive,
         std::time::Duration::from_secs(30),
     )?;
@@ -883,7 +907,7 @@ fn resolve_note<'a>(graph: &'a [GraphNote], query: &str) -> Result<&'a GraphNote
             bail!("ambiguous note: {query}");
         }
     }
-    bail!("note not found: {query}")
+    Err(NotFoundError(format!("note not found: {query}")).into())
 }
 fn top_hubs(graph: &[GraphNote]) -> Vec<Value> {
     let mut notes: Vec<_> = graph.iter().collect();
